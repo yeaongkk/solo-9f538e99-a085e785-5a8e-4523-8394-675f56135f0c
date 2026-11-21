@@ -22,6 +22,7 @@ from .planner import (
     compute_plan,
     released_logs,
 )
+from .sampler import Sampler
 
 # How long to let writers finish a write and close old descriptors.
 SETTLE_SECONDS = 0.5
@@ -119,12 +120,26 @@ class ScanView:
     def is_controllable(self, proc_id: procfs.ProcId) -> bool:
         return any(v.ident == proc_id for v in self.agents_live)
 
+    def controllable_holders(self, log: LogRecord) -> List[procfs.ProcId]:
+        return sorted(
+            proc_id
+            for proc_id in log.holders
+            if proc_id in self.controllable
+        )
+
+    def sample_options(self) -> List[LogRecord]:
+        """Deleted logs still held by at least two controllable writers."""
+        return [
+            log for log in self.logs if len(self.controllable_holders(log)) >= 2
+        ]
+
 
 class Controller:
     def __init__(self, config: Config):
         self.config = config
         self._plans: Dict[str, PlanSnapshot] = {}
         self._lock = threading.Lock()
+        self.sampler = Sampler(config)
 
     # -- scanning ----------------------------------------------------------
     def scan(self) -> ScanView:
@@ -377,6 +392,18 @@ class Controller:
         )
         self.drop_snapshot(snap.token)
         return report
+
+    # -- write attribution --------------------------------------------------
+    def sample_writes(self, key: procfs.FileKey, seconds: float):
+        """Sample who appended most to ``key`` over a shared window.
+
+        Runs against a fresh scan so the holder set is current.  The sampler
+        itself serialises rounds; a concurrent request raises RoundBusy.
+        """
+        view = self.scan()
+        log = view.scan.log_for(key)
+        path = log.path if log is not None else ""
+        return self.sampler.sample(view, key, seconds, path=path)
 
     # -- demo helpers ------------------------------------------------------
     def demo_rotate(self) -> List[Tuple[str, str]]:

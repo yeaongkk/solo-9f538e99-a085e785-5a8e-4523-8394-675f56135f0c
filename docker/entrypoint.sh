@@ -19,12 +19,14 @@ if [ "${DEMO_WRITERS:-1}" != "0" ]; then
 fi
 
 # One worker: plans are held in process memory and must be validated by the
-# same process that issued them.  Threads keep the UI responsive.
+# same process that issued them.  Threads keep the UI responsive while a
+# sampling round is waiting out its window (capped at 60s), so the worker
+# timeout must stay comfortably above that.
 exec gunicorn \
   --bind "0.0.0.0:${PORT:-8080}" \
   --workers 1 \
   --threads 8 \
-  --timeout 60 \
+  --timeout 120 \
   --access-logfile - \
   --error-logfile - \
   "logreclaim.wsgi:app"

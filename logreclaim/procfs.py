@@ -45,6 +45,21 @@ class FileKey:
     def label(self) -> str:
         return f"{os.major(self.dev)}:{os.minor(self.dev)}/{self.ino}"
 
+    @classmethod
+    def parse(cls, text: str) -> Optional["FileKey"]:
+        """Parse the ``major:minor/inode`` form produced by ``label``."""
+        try:
+            device, _, inode = text.partition("/")
+            major, _, minor = device.partition(":")
+            if not (device and inode and minor):
+                return None
+            return cls(
+                dev=os.makedev(int(major), int(minor)),
+                ino=int(inode),
+            )
+        except (TypeError, ValueError):
+            return None
+
 
 @dataclass
 class OpenFile:

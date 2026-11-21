@@ -46,6 +46,37 @@
   </div>
 </section>
 
+<section class="panel">
+  <h2>谁写得最多（写入量采样）</h2>
+  {% set options = view.sample_options() %}
+  {% if options %}
+    <form method="post" action="{{ url_for('sample_writes') }}" class="plan-form">
+      <label for="sample_key">选择一份仍由多个受控进程持有的已删除日志</label>
+      <select id="sample_key" name="key" required>
+        {% for log in options %}
+          <option value="{{ log.key.label }}">
+            {{ log.path or log.key.label }} · {{ log.key.label }}
+            （{{ view.controllable_holders(log)|length }} 个受控持有者）
+          </option>
+        {% endfor %}
+      </select>
+      <label for="sample_seconds">采样时长（秒）
+        <input id="sample_seconds" name="seconds" type="number" min="0.5" step="0.5"
+               value="5" required>
+      </label>
+      <button class="btn" type="submit">开始采样</button>
+    </form>
+    <p class="hint">
+      同一轮内所有进程使用相同的起止时刻，按写入完成时刻统计追加到所选 inode 的字节。
+      采样期间网页仍可照常执行回收；同一时刻只运行一轮采样。
+    </p>
+  {% else %}
+    <p class="hint">
+      当前没有同时被多个受控进程持有的已删除日志，无法比较写入量。
+    </p>
+  {% endif %}
+</section>
+
 {% if view.logs %}
 <section class="panel">
   <h2>被持有的已删除日志</h2>

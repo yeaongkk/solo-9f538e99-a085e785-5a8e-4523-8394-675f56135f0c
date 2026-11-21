@@ -131,7 +131,15 @@ dd { margin: 2px 0 0; font-size: 17px; font-family: var(--mono); }
   border: 1px solid var(--line); background: #0d1218; color: var(--text);
   font-family: var(--mono); font-size: 14px;
 }
-.plan-form input:focus { outline: 2px solid rgba(76, 194, 255, .35); border-color: var(--accent); }
+.plan-form select {
+  min-width: 320px; max-width: 100%; padding: 9px 12px; border-radius: 10px;
+  border: 1px solid var(--line); background: #0d1218; color: var(--text);
+  font-family: var(--mono); font-size: 13px;
+}
+.plan-form input#sample_seconds { width: 96px; }
+.plan-form select:focus, .plan-form input:focus {
+  outline: 2px solid rgba(76, 194, 255, .35); border-color: var(--accent);
+}
 
 .lead { font-size: 15px; margin: 6px 0 14px; }
 .lead.ok { color: #8ee096; }

@@ -11,7 +11,8 @@ from flask import Flask, flash, redirect, render_template, request, url_for
 
 from .config import Config
 from .controller import Controller
-from .procfs import block_report, human_bytes, mib_to_bytes
+from .procfs import FileKey, block_report, human_bytes, mib_to_bytes
+from .sampler import RoundBusy
 
 
 def create_app(config: Optional[Config] = None) -> Flask:
@@ -50,6 +51,31 @@ def create_app(config: Optional[Config] = None) -> Flask:
             target_mib="",
             error=None,
         )
+
+    @app.post("/sample")
+    def sample_writes():
+        raw_key = (request.form.get("key") or "").strip()
+        key = FileKey.parse(raw_key)
+        if key is None:
+            flash("请选择一份有效的已删除日志。", "warning")
+            return redirect(url_for("index"))
+        raw_seconds = (request.form.get("seconds") or "5").strip()
+        try:
+            seconds = float(raw_seconds)
+        except ValueError:
+            seconds = 0.0
+        if not math.isfinite(seconds) or seconds <= 0:
+            flash("采样时长必须大于 0 秒。", "warning")
+            return redirect(url_for("index"))
+        # The contract is a 5-second sample; keep a small allowance for the
+        # round-trip while refusing anything that would tie the UI up.
+        seconds = min(seconds, 60.0)
+        try:
+            sample = controller.sample_writes(key, seconds)
+        except RoundBusy:
+            flash("已有一轮采样在进行，本次未启动，请稍后再试。", "warning")
+            return redirect(url_for("index"))
+        return render_template("sample.html", sample=sample)
 
     @app.post("/plan")
     def plan_view():

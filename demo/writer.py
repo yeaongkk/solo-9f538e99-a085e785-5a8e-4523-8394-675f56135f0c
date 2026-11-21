@@ -36,10 +36,16 @@ import socket
 import sys
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Deque, Dict, List, Optional, Tuple
 
 STOP = threading.Event()
+
+# Keep enough history for a sampling round plus slack, but never grow without
+# bound.  Events are (dev, ino, bytes, completion_monotonic).
+EVENT_RETENTION_SECONDS = 900.0
+EVENT_MAXLEN = 500_000
 
 
 def log(message: str) -> None:
@@ -82,13 +88,18 @@ class Target:
             except OSError:
                 pass
 
-    def write(self, payload: bytes) -> None:
+    def write(self, payload: bytes) -> Optional[int]:
+        """Append ``payload``; return the number of bytes the kernel accepted."""
         if self.fh is None:
-            return
+            return None
         try:
-            self.fh.write(payload)
+            written = self.fh.write(payload)
         except (OSError, ValueError) as exc:
             self.last_error = getattr(exc, "strerror", None) or str(exc)
+            return None
+        if written is None:            # buffered IO without a count
+            return len(payload)
+        return int(written)
 
     def close(self) -> None:
         if self.fh is not None:
@@ -111,6 +122,18 @@ class Writer:
         self.control: Optional[socket.socket] = None
         self.control_thread: Optional[threading.Thread] = None
         self.registered: Optional[str] = None
+        # (dev, ino, byte_count, completion_time), appended after each write
+        # returns.  Keyed by inode rather than path so a reopen in the middle of
+        # a sampling round still attributes earlier bytes to the old inode.
+        self.write_events: Deque[Tuple[int, int, int, float]] = deque()
+        self.total_events = 0
+        self.events_dropped = 0
+        # Completion time of the newest event we had to discard (age or cap).
+        # Anything written at or after this instant is guaranteed retained, so
+        # a sampling window starting later than this can be answered completely.
+        self.history_start = 0.0
+        self.started_monotonic = time.monotonic()
+        self.started_at = time.time()
 
     # -- handle management -------------------------------------------------
     def compose_targets(self) -> List[Target]:
@@ -140,6 +163,8 @@ class Writer:
     def register(self) -> None:
         if not self.args.control:
             return
+        self.started_monotonic = time.monotonic()
+        self.started_at = time.time()
         directory = os.path.join(self.args.control, "agents")
         os.makedirs(directory, exist_ok=True)
         socket_path = os.path.join(directory, f"{self.name}.sock")
@@ -161,7 +186,7 @@ class Writer:
             "socket": socket_path,
             "paths": [t.path for t in self.handles],
             "modes": sorted(self.mode),
-            "started_at": time.time(),
+            "started_at": self.started_at,
         }
         meta_path = os.path.join(directory, f"{self.name}.json")
         tmp = meta_path + ".tmp"
@@ -206,10 +231,77 @@ class Writer:
             return self.status()
         if op == "reopen":
             return self.reopen(request.get("paths") or [])
+        if op == "stats":
+            return self.stats(
+                request.get("since"),
+                request.get("until"),
+                request.get("key"),
+            )
         if op == "shutdown":
             STOP.set()
             return {"ok": True, "pid": os.getpid()}
         return {"ok": False, "error": f"unknown op {op!r}"}
+
+    def stats(self, since, until, key) -> Dict:
+        """Actual appended bytes per inode with completions in (since, until].
+
+        ``since``/``until`` are ``time.monotonic()`` values supplied by the
+        caller; ``key`` restricts the reply to one ``[dev, ino]`` pair.
+        Returns ``covered`` so the caller can tell a complete interval from a
+        partial one (writer started late, events pruned, clock swapped).
+        """
+        if not isinstance(since, (int, float)) or not isinstance(until, (int, float)):
+            return {"ok": False, "error": "since/until must be numbers"}
+        if until < since:
+            return {"ok": False, "error": "until precedes since"}
+        want: Optional[Tuple[int, int]] = None
+        if isinstance(key, (list, tuple)) and len(key) == 2:
+            want = (int(key[0]), int(key[1]))
+
+        with self.lock:
+            self._prune_events(time.monotonic())
+            by_key: Dict[Tuple[int, int], int] = {}
+            for dev, ino, nbytes, done in self.write_events:
+                if done <= since or done > until:
+                    continue
+                if want is not None and (dev, ino) != want:
+                    continue
+                by_key[(dev, ino)] = by_key.get((dev, ino), 0) + nbytes
+            # Complete only if we were serving writes before the window opened
+            # and no discarded event could have completed inside it.  A writer
+            # that has never written anything is complete and its zero is real.
+            covered = self.started_monotonic <= since and self.history_start <= since
+            return {
+                "ok": True,
+                "pid": os.getpid(),
+                "starttime": proc_starttime(os.getpid()),
+                "since": since,
+                "until": until,
+                "history_start": self.history_start,
+                "covered": covered,
+                "dropped": self.events_dropped,
+                "bytes": [
+                    {"dev": dev, "ino": ino, "bytes": nbytes}
+                    for (dev, ino), nbytes in sorted(by_key.items())
+                ],
+            }
+
+    def _prune_events(self, now: float) -> None:
+        cutoff = now - EVENT_RETENTION_SECONDS
+        while self.write_events and self.write_events[0][3] < cutoff:
+            self._discard_oldest()
+
+    def _discard_oldest(self) -> None:
+        _dev, _ino, _nbytes, done = self.write_events.popleft()
+        self.events_dropped += 1
+        # Everything completed at or after this instant is still retained.
+        self.history_start = max(self.history_start, done)
+
+    def _record_event(self, dev: int, ino: int, nbytes: int, done: float) -> None:
+        self.write_events.append((dev, ino, nbytes, done))
+        while len(self.write_events) > EVENT_MAXLEN:
+            self._discard_oldest()
+        self.total_events += 1
 
     def status(self) -> Dict:
         handles = []
@@ -303,8 +395,21 @@ class Writer:
                     # not grow a deleted inode without bound.
                     continue
                 chunk = self.payload(target, self.args.chunk)
-                target.write(chunk)
-                target.written += len(chunk)
+                accepted = target.write(chunk)
+                if accepted is None:
+                    continue
+                target.written += accepted
+                # Record the completion *after* write() returned, with the
+                # count the kernel accepted, keyed by the inode that actually
+                # received it.  A later reopen therefore cannot reattribute
+                # bytes written to the old inode during this round.
+                try:
+                    st = os.fstat(target.fd)
+                except OSError:
+                    continue
+                self._record_event(
+                    st.st_dev, st.st_ino, accepted, time.monotonic()
+                )
 
     def write_loop(self) -> None:
         while not STOP.is_set():

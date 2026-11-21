@@ -1,0 +1,77 @@
+{% extends "base.html" %}
+{% block title %}写入量采样{% endblock %}
+
+{% block content %}
+<section class="panel">
+  <h2>写入量采样结果</h2>
+  <p class="lead">
+    <span class="path">{{ sample.path or '（路径未知）' }}</span>
+    <code>{{ sample.key.label }}</code>
+  </p>
+  <dl class="stats wide">
+    <div><dt>同一观测窗口</dt>
+      <dd><code>{{ sample.started_at|ts }}</code> → <code>{{ sample.ended_at|ts }}</code></dd></div>
+    <div><dt>实际时长</dt><dd>{{ '%.2f'|format(sample.duration) }} 秒</dd></div>
+    <div><dt>受测进程</dt><dd>{{ sample.samples|length }} 个</dd></div>
+    <div><dt>缺测</dt><dd>{{ sample.missing_count }} 个</dd></div>
+  </dl>
+  <p class="hint">
+    所有进程使用相同的起止时刻；字节数按写入完成时刻计入。进程在采样中重开并切到新
+    inode 时，重开前写给旧 inode 的字节仍计入本轮。
+  </p>
+</section>
+
+<section class="panel">
+  <h2>按写入量排序</h2>
+  <table class="grid">
+    <thead>
+      <tr>
+        <th class="num">#</th>
+        <th>进程</th>
+        <th class="num">写入字节</th>
+        <th class="num">写入次数</th>
+        <th>状态</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for item in sample.ranked() %}
+        <tr>
+          <td class="num">{{ loop.index }}</td>
+          <td>{{ item.name }} <code>{{ item.process.pid }}</code></td>
+          <td class="num">
+            {% if item.measured %}
+              {{ item.bytes_written|bytes }}
+            {% else %}
+              <span class="muted">—</span>
+            {% endif %}
+          </td>
+          <td class="num">
+            {% if item.measured %}{{ item.events }}{% else %}<span class="muted">—</span>{% endif %}
+          </td>
+          <td>
+            {% if item.measured %}
+              {% if item.bytes_written %}
+                <span class="tag tag-ok">实测</span>
+              {% else %}
+                <span class="tag tag-ok">实测 0 字节</span>
+              {% endif %}
+            {% else %}
+              <span class="tag tag-off">缺测</span>
+              <small class="muted">{{ item.reason }}</small>
+            {% endif %}
+          </td>
+        </tr>
+      {% else %}
+        <tr><td colspan="5" class="muted">该 inode 没有被任何进程持有。</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  <p class="hint">
+    “缺测”表示该进程无法提供整段窗口的统计（不受控、连接失败、启动晚于窗口起点或历史被截断），
+    与“实测 0 字节”不同：后者确认整段窗口内没有追加。
+  </p>
+  <div class="row">
+    <a class="btn ghost" href="{{ url_for('index') }}">返回概览</a>
+  </div>
+</section>
+{% endblock %}

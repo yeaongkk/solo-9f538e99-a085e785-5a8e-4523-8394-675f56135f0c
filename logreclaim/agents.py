@@ -12,7 +12,7 @@ import json
 import os
 import socket
 from dataclasses import dataclass, field
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
 from .procfs import ProcId, read_stat
 
@@ -114,11 +114,11 @@ def is_agent_socket(state_dir: str, path: str) -> bool:
     return real == root or real.startswith(root + os.sep)
 
 
-def send_command(
+def _send_raw(
     state_dir: str,
     socket_path: str,
     payload: Dict[str, Any],
-    timeout: float = 3.0,
+    timeout: float,
 ) -> Dict[str, Any]:
     if not is_agent_socket(state_dir, socket_path):
         raise AgentError("拒绝连接：套接字不在 agent 目录内")
@@ -153,6 +153,35 @@ def send_command(
         return json.loads(raw.decode("utf-8", "replace"))
     except ValueError as exc:
         raise AgentError("写入进程返回了无效响应") from exc
+
+
+def send_command(
+    state_dir: str,
+    socket_path: str,
+    payload: Dict[str, Any],
+    timeout: float = 3.0,
+) -> Dict[str, Any]:
+    return _send_raw(state_dir, socket_path, payload, timeout)
+
+
+def fetch_write_stats(
+    state_dir: str,
+    socket_path: str,
+    since: float,
+    until: float,
+    key: Optional[Tuple[int, int]] = None,
+    timeout: float = 3.0,
+) -> Dict[str, Any]:
+    """Ask one writer how many bytes it appended to ``key`` in (since, until].
+
+    The writer samples its own completion log, so it is authoritative even if
+    it reopened the file mid-round: bytes written to the old inode before the
+    reopen stay attributed to that inode.
+    """
+    payload: Dict[str, Any] = {"op": "stats", "since": since, "until": until}
+    if key is not None:
+        payload["key"] = [key[0], key[1]]
+    return _send_raw(state_dir, socket_path, payload, timeout)
 
 
 def close_agent(info: AgentInfo, state_dir: str) -> None:
